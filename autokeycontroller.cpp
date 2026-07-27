@@ -1,18 +1,20 @@
 #include "autokeycontroller.h"
 
 #include <QCoreApplication>
+#include <QRandomGenerator>
 #include <QSettings>
 #include <Qt>
 
+#include <algorithm>
 #include <windows.h>
 
 namespace
 {
 constexpr int kHotkeyId = 1;
 constexpr UINT kDefaultHotkeyVirtualKey = VK_NUMPAD4;
-constexpr WPARAM kSendVirtualKey = '1';
-constexpr DWORD kTargetProcessIdCurrent = 0;
+constexpr int kMaxBoundWindows = 5;
 constexpr auto kHotkeySettingsKey = "hotkey/virtualKey";
+constexpr auto kSyncedKeysSettingsKey = "sync/keys";
 
 LPARAM makeKeyLParam(const UINT virtualKey, const bool isKeyUp)
 {
@@ -26,29 +28,17 @@ LPARAM makeKeyLParam(const UINT virtualKey, const bool isKeyUp)
 }
 }
 
+AutoKeyController *AutoKeyController::s_instance = nullptr;
+
 AutoKeyController::AutoKeyController(QObject *parent)
     : QObject(parent)
 {
+    s_instance = this;
+
     m_hotkeyVirtualKey = loadHotkeySetting();
-
-    m_timer.setInterval(1000);
-    connect(&m_timer, &QTimer::timeout, this, [this]() {
-        if (m_targetWindow == nullptr) {
-            return;
-        }
-
-        const auto targetWindow = static_cast<HWND>(m_targetWindow);
-        if (!IsWindow(targetWindow)) {
-            m_timer.stop();
-            m_targetWindow = nullptr;
-            updateStatus(QStringLiteral("Target window is no longer valid. Press %1 again on the target window.").arg(hotkeyText()));
-            return;
-        }
-
-        sendKeyOne();
-        const QString title = windowTitle(m_targetWindow);
-        updateStatus(QStringLiteral("Sending key 1 to locked window \"%1\" once per second, even in background.").arg(title));
-    });
+    loadSyncedKeysSetting();
+    loadPreDecorationsSetting();
+    loadPreOnlySetting();
 
     QCoreApplication::instance()->installNativeEventFilter(this);
 
@@ -59,18 +49,32 @@ AutoKeyController::AutoKeyController(QObject *parent)
         }
 
         saveHotkeySetting();
-        updateStatus(QStringLiteral("Saved hotkey was unavailable, so the app fell back to %1.")
+        updateStatus(QStringLiteral("保存的热键不可用，已回退到 %1。")
                          .arg(hotkeyTextForVirtualKey(m_hotkeyVirtualKey)));
         return;
     }
 
+    installKeyboardHook();
+
+    m_sendTimer.setSingleShot(true);
+    connect(&m_sendTimer, &QTimer::timeout, this, &AutoKeyController::processSendQueue);
+
+    m_repeatTimer.setInterval(33);  // 约 30Hz，模拟 Windows 自动重复速率
+    connect(&m_repeatTimer, &QTimer::timeout, this, &AutoKeyController::onRepeatTimeout);
+
+    m_bindingActive = true;
+    emit bindingActiveChanged();
     updateStatus(hotkeyInstructionText());
+
+    loadBoundWindowsAndRebind();
 }
 
 AutoKeyController::~AutoKeyController()
 {
     QCoreApplication::instance()->removeNativeEventFilter(this);
+    removeKeyboardHook();
     UnregisterHotKey(nullptr, kHotkeyId);
+    s_instance = nullptr;
 }
 
 bool AutoKeyController::capturingHotkey() const
@@ -88,10 +92,40 @@ QString AutoKeyController::statusText() const
     return m_statusText;
 }
 
+int AutoKeyController::boundCount() const
+{
+    return m_boundWindows.size();
+}
+
+bool AutoKeyController::bindingActive() const
+{
+    return m_bindingActive;
+}
+
+bool AutoKeyController::syncEnabled() const
+{
+    return m_syncEnabled;
+}
+
+QString AutoKeyController::boundWindowsText() const
+{
+    if (m_boundWindows.isEmpty()) {
+        return QStringLiteral("尚未绑定窗口");
+    }
+
+    QStringList lines;
+    for (int i = 0; i < m_boundWindows.size(); ++i) {
+        const HWND hwnd = m_boundWindows.at(i);
+        const QString title = IsWindow(hwnd) ? windowTitle(hwnd) : QStringLiteral("(窗口已失效)");
+        lines.append(QStringLiteral("%1. %2").arg(i + 1).arg(title));
+    }
+    return lines.join(QStringLiteral("\n"));
+}
+
 void AutoKeyController::beginHotkeyCapture()
 {
     setCapturingHotkey(true);
-    updateStatus(QStringLiteral("Press a key in this window to set a new global hotkey."));
+    updateStatus(QStringLiteral("请在本窗口按下一个键，作为新的绑定热键。"));
 }
 
 void AutoKeyController::cancelHotkeyCapture()
@@ -109,12 +143,40 @@ void AutoKeyController::setHotkeyFromQtKey(const int qtKey, const int qtModifier
     const UINT virtualKey = virtualKeyFromQtKey(qtKey, qtModifiers);
     if (virtualKey == 0) {
         setCapturingHotkey(false);
-        updateStatus(QStringLiteral("That key is not supported. Try letters, numbers, function keys, arrows, or numpad keys."));
+        updateStatus(QStringLiteral("该键不支持，请尝试字母、数字、功能键、方向键或小键盘键。"));
         return;
     }
 
     setCapturingHotkey(false);
     setHotkeyVirtualKey(virtualKey);
+}
+
+void AutoKeyController::resetBindings()
+{
+    m_boundWindows.clear();
+    m_bindingActive = true;
+    emit boundCountChanged();
+    emit bindingActiveChanged();
+    QSettings settings;
+    settings.beginGroup(QStringLiteral("bound"));
+    settings.remove(QStringLiteral(""));
+    settings.endGroup();
+    updateStatus(QStringLiteral("已重置全部绑定。切换到魔兽窗口后按 %1 开始绑定。").arg(hotkeyText()));
+}
+
+void AutoKeyController::finishBinding()
+{
+    if (!m_bindingActive) {
+        return;
+    }
+    m_bindingActive = false;
+    emit bindingActiveChanged();
+    saveBoundWindowsSetting();
+    if (m_boundWindows.size() >= 2) {
+        updateStatus(QStringLiteral("绑定流程结束（共 %1 个窗口）。1号窗口按同步键将转发到其他窗口。").arg(m_boundWindows.size()));
+    } else {
+        updateStatus(QStringLiteral("绑定流程结束，但绑定窗口数不足 2 个，无法同步。请重置后重新绑定。"));
+    }
 }
 
 bool AutoKeyController::nativeEventFilter(const QByteArray &eventType, void *message, qintptr *result)
@@ -124,40 +186,238 @@ bool AutoKeyController::nativeEventFilter(const QByteArray &eventType, void *mes
 
     const auto msg = static_cast<MSG *>(message);
     if (msg->message == WM_HOTKEY && msg->wParam == kHotkeyId) {
-        handleHotkey();
+        handleBindHotkey();
         return true;
     }
 
     return false;
 }
 
-void AutoKeyController::handleHotkey()
+void AutoKeyController::switchToBoundWindow(const int index)
 {
+    if (index < 0 || index >= m_boundWindows.size()) {
+        return;
+    }
+    const HWND target = m_boundWindows.at(index);
+    if (!IsWindow(target)) {
+        return;
+    }
+
+    const HWND current = GetForegroundWindow();
+    if (current == target) {
+        return; // 已是前台
+    }
+
+    // 最小化则先恢复
+    if (IsIconic(target)) {
+        ShowWindow(target, SW_RESTORE);
+    }
+
+    // 解除 Windows 前台锁定：模拟一次 Alt 键按下再松开
+    keybd_event(VK_MENU, 0, 0, 0);
+    keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0);
+
+    SetForegroundWindow(target);
+}
+
+void AutoKeyController::handleBindHotkey()
+{
+    if (!m_bindingActive) {
+        updateStatus(QStringLiteral("绑定已结束。点击「重置绑定」可重新开始绑定流程。"));
+        return;
+    }
+
+    if (m_boundWindows.size() >= kMaxBoundWindows) {
+        finishBinding();
+        return;
+    }
+
     const HWND foregroundWindow = GetForegroundWindow();
     if (foregroundWindow == nullptr) {
-        updateStatus(QStringLiteral("No foreground window detected. Try again."));
+        updateStatus(QStringLiteral("未检测到前台窗口，请重试。"));
         return;
     }
 
-    DWORD processId = kTargetProcessIdCurrent;
+    DWORD processId = 0;
     GetWindowThreadProcessId(foregroundWindow, &processId);
     if (processId == GetCurrentProcessId()) {
-        updateStatus(QStringLiteral("Focus the target program window before pressing %1.").arg(hotkeyText()));
+        updateStatus(QStringLiteral("请先切换到魔兽窗口，再按 %1 进行绑定。").arg(hotkeyText()));
         return;
     }
 
-    if (m_timer.isActive() && m_targetWindow == foregroundWindow) {
-        m_timer.stop();
-        m_targetWindow = nullptr;
-        updateStatus(QStringLiteral("Stopped. Focus a target window and press %1 to start again.").arg(hotkeyText()));
+    if (m_boundWindows.contains(foregroundWindow)) {
+        updateStatus(QStringLiteral("该窗口已绑定（第 %1 个），请切换到其他魔兽窗口。")
+                        .arg(m_boundWindows.indexOf(foregroundWindow) + 1));
         return;
     }
 
-    m_targetWindow = foregroundWindow;
-    m_timer.start();
+    m_boundWindows.append(foregroundWindow);
+    const int count = m_boundWindows.size();
+    const QString title = windowTitle(foregroundWindow);
+    emit boundCountChanged();
 
-    const QString title = windowTitle(m_targetWindow);
-    updateStatus(QStringLiteral("Locked window \"%1\". Key 1 will be sent once per second in background.").arg(title));
+    if (count >= kMaxBoundWindows) {
+        finishBinding();
+    } else {
+        updateStatus(QStringLiteral("已绑定第 %1 个窗口 \"%2\"，还需 %3 个。可点「停止绑定」提前结束。")
+                        .arg(count).arg(title).arg(kMaxBoundWindows - count));
+    }
+}
+
+void AutoKeyController::installKeyboardHook()
+{
+    if (m_keyboardHook != nullptr) {
+        return;
+    }
+    m_keyboardHook = SetWindowsHookExW(WH_KEYBOARD_LL, lowLevelKeyboardProc, GetModuleHandleW(nullptr), 0);
+}
+
+void AutoKeyController::removeKeyboardHook()
+{
+    if (m_keyboardHook != nullptr) {
+        UnhookWindowsHookEx(m_keyboardHook);
+        m_keyboardHook = nullptr;
+    }
+}
+
+void AutoKeyController::forwardKeyToBoundWindows(const unsigned int virtualKey, const bool isKeyDown, const bool isKeyUp)
+{
+    if (!m_syncEnabled || m_bindingActive || m_boundWindows.size() < 2) {
+        return;
+    }
+
+    if (!m_syncedKeys.contains(virtualKey)) {
+        return;
+    }
+
+    const HWND foregroundWindow = GetForegroundWindow();
+    if (foregroundWindow != m_boundWindows.first()) {
+        return;
+    }
+
+    const bool preOnly = m_preOnlyKeys.contains(virtualKey);
+
+    if (isKeyDown) {
+        auto preIt = m_preDecorations.constFind(virtualKey);
+        if (preIt != m_preDecorations.constEnd()) {
+            for (const unsigned int preVk : preIt.value()) {
+                enqueueBroadcast(preVk, true, 150);   // 前置键 keydown，按住至少 150ms
+                enqueueBroadcast(preVk, false, 0);    // 前置键 keyup
+            }
+        }
+        if (!preOnly) {
+            enqueueBroadcast(virtualKey, true, 0);   // 原按键 keydown
+        }
+    }
+    if (isKeyUp && !preOnly) {
+        enqueueBroadcast(virtualKey, false, 0);  // 原按键 keyup
+    }
+}
+
+void AutoKeyController::enqueueBroadcast(const unsigned int virtualKey, const bool isKeyDown, const int minDelayAfterMs)
+{
+    m_sendQueue.enqueue(SendTask{virtualKey, isKeyDown, minDelayAfterMs});
+    if (!m_sendTimer.isActive()) {
+        processSendQueue();
+    }
+}
+
+void AutoKeyController::processSendQueue()
+{
+    m_repeatTimer.stop();
+
+    if (m_sendQueue.isEmpty()) {
+        m_sendTimer.stop();
+        return;
+    }
+
+    const SendTask task = m_sendQueue.dequeue();
+    for (int i = 1; i < m_boundWindows.size(); ++i) {
+        const HWND target = m_boundWindows.at(i);
+        if (!IsWindow(target)) {
+            continue;
+        }
+        if (task.isKeyDown) {
+            PostMessageW(target, WM_KEYDOWN, task.virtualKey, makeKeyLParam(task.virtualKey, false));
+        } else {
+            PostMessageW(target, WM_KEYUP, task.virtualKey, makeKeyLParam(task.virtualKey, true));
+        }
+    }
+
+    if (!m_sendQueue.isEmpty() || task.minDelayAfterMs > 0) {
+        const int baseDelay = QRandomGenerator::global()->bounded(30, 101);
+        const int delay = qMax(baseDelay, task.minDelayAfterMs);
+
+        // 前置键按住期间持续重发 keydown，模拟 Windows 自动重复
+        if (task.isKeyDown && task.minDelayAfterMs > 0) {
+            m_repeatKey = task.virtualKey;
+            m_repeatTimer.start();
+        }
+
+        m_sendTimer.start(delay);
+    }
+}
+
+void AutoKeyController::onRepeatTimeout()
+{
+    for (int i = 1; i < m_boundWindows.size(); ++i) {
+        const HWND target = m_boundWindows.at(i);
+        if (!IsWindow(target)) {
+            continue;
+        }
+        PostMessageW(target, WM_KEYDOWN, m_repeatKey, makeKeyLParam(m_repeatKey, false));
+    }
+}
+
+LRESULT CALLBACK AutoKeyController::lowLevelKeyboardProc(const int code, const WPARAM wParam, const LPARAM lParam)
+{
+    if (code == HC_ACTION && s_instance != nullptr) {
+        const auto *kb = reinterpret_cast<const KBDLLHOOKSTRUCT *>(lParam);
+        const UINT vk = kb->vkCode;
+
+        // F10 切换同步开关
+        if (vk == VK_F10) {
+            const bool isKeyDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
+            if (isKeyDown) {
+                s_instance->m_syncEnabled = !s_instance->m_syncEnabled;
+                emit s_instance->syncEnabledChanged();
+                s_instance->updateStatus(s_instance->m_syncEnabled
+                    ? QStringLiteral("同步已开启。")
+                    : QStringLiteral("同步已停止（按 F10 重新开启）。"));
+            }
+            return 1; // 拦截
+        }
+
+        // Numpad 1-5 切换到对应绑定窗口
+        if (vk >= VK_NUMPAD1 && vk <= VK_NUMPAD5) {
+            const bool isKeyDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
+            if (isKeyDown) {
+                s_instance->switchToBoundWindow(static_cast<int>(vk - VK_NUMPAD1));
+            }
+            return 1; // 拦截，不传给游戏
+        }
+
+        if (s_instance->m_syncedKeys.contains(vk)) {
+            const bool isKeyDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
+            const bool isKeyUp = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
+            if (isKeyDown) {
+                // 有前置装饰的键：忽略 Windows 自动重复的 keydown，只处理首次按下
+                const auto preIt = s_instance->m_preDecorations.constFind(vk);
+                const bool hasPre = (preIt != s_instance->m_preDecorations.constEnd()) && !preIt.value().isEmpty();
+                if (hasPre) {
+                    if (s_instance->m_keysDown.contains(vk)) {
+                        return CallNextHookEx(nullptr, code, wParam, lParam);
+                    }
+                    s_instance->m_keysDown.insert(vk);
+                }
+                s_instance->forwardKeyToBoundWindows(vk, true, false);
+            } else if (isKeyUp) {
+                s_instance->m_keysDown.remove(vk);
+                s_instance->forwardKeyToBoundWindows(vk, false, true);
+            }
+        }
+    }
+    return CallNextHookEx(nullptr, code, wParam, lParam);
 }
 
 bool AutoKeyController::registerHotkey(const UINT virtualKey)
@@ -165,7 +425,7 @@ bool AutoKeyController::registerHotkey(const UINT virtualKey)
     UnregisterHotKey(nullptr, kHotkeyId);
 
     if (!RegisterHotKey(nullptr, kHotkeyId, MOD_NOREPEAT, virtualKey)) {
-        updateStatus(QStringLiteral("Failed to register hotkey %1. It may already be in use or need administrator rights.")
+        updateStatus(QStringLiteral("注册热键 %1 失败，可能已被占用或需要管理员权限。")
                          .arg(hotkeyTextForVirtualKey(virtualKey)));
         return false;
     }
@@ -192,15 +452,231 @@ void AutoKeyController::saveHotkeySetting() const
     settings.sync();
 }
 
-void AutoKeyController::sendKeyOne()
+QVariantList AutoKeyController::syncedKeys() const
 {
-    if (m_targetWindow == nullptr) {
+    QList<unsigned int> keys = m_syncedKeys.values();
+    std::sort(keys.begin(), keys.end());
+    QVariantList out;
+    out.reserve(keys.size());
+    for (const unsigned int vk : keys) {
+        out.append(vk);
+    }
+    return out;
+}
+
+QString AutoKeyController::syncedKeysDisplay() const
+{
+    if (m_syncedKeys.isEmpty()) {
+        return QStringLiteral("无");
+    }
+
+    QList<unsigned int> keys = m_syncedKeys.values();
+    std::sort(keys.begin(), keys.end());
+    QStringList parts;
+    parts.reserve(keys.size());
+    for (const unsigned int vk : keys) {
+        parts.append(hotkeyTextForVirtualKey(vk));
+    }
+    return parts.join(QStringLiteral(", "));
+}
+
+bool AutoKeyController::isSynced(const unsigned int virtualKey) const
+{
+    return m_syncedKeys.contains(virtualKey);
+}
+
+void AutoKeyController::toggleSyncedKey(const unsigned int virtualKey)
+{
+    setSynced(virtualKey, !m_syncedKeys.contains(virtualKey));
+}
+
+void AutoKeyController::setSynced(const unsigned int virtualKey, const bool synced)
+{
+    const bool wasSynced = m_syncedKeys.contains(virtualKey);
+    if (synced == wasSynced) {
         return;
     }
 
-    const auto targetWindow = static_cast<HWND>(m_targetWindow);
-    PostMessageW(targetWindow, WM_KEYDOWN, kSendVirtualKey, makeKeyLParam(kSendVirtualKey, false));
-    PostMessageW(targetWindow, WM_KEYUP, kSendVirtualKey, makeKeyLParam(kSendVirtualKey, true));
+    if (synced) {
+        m_syncedKeys.insert(virtualKey);
+    } else {
+        m_syncedKeys.remove(virtualKey);
+    }
+
+    saveSyncedKeysSetting();
+    emit syncedKeysChanged();
+}
+
+void AutoKeyController::loadSyncedKeysSetting()
+{
+    const QSettings settings;
+    const QVariantList list = settings.value(QLatin1String(kSyncedKeysSettingsKey)).toList();
+    if (list.isEmpty()) {
+        for (unsigned int vk = '1'; vk <= '9'; ++vk) {
+            m_syncedKeys.insert(vk);
+        }
+        return;
+    }
+
+    for (const QVariant &v : list) {
+        bool ok = false;
+        const unsigned int vk = v.toUInt(&ok);
+        if (ok && vk != 0) {
+            m_syncedKeys.insert(vk);
+        }
+    }
+}
+
+void AutoKeyController::saveSyncedKeysSetting() const
+{
+    QSettings settings;
+    QVariantList list;
+    list.reserve(m_syncedKeys.size());
+    for (const unsigned int vk : m_syncedKeys) {
+        list.append(vk);
+    }
+    settings.setValue(QLatin1String(kSyncedKeysSettingsKey), list);
+    settings.sync();
+}
+
+QVariantList AutoKeyController::preDecorations(const unsigned int virtualKey) const
+{
+    QVariantList out;
+    auto it = m_preDecorations.constFind(virtualKey);
+    if (it != m_preDecorations.constEnd()) {
+        out.reserve(it.value().size());
+        for (const unsigned int vk : it.value()) {
+            out.append(vk);
+        }
+    }
+    return out;
+}
+
+void AutoKeyController::addPreDecoration(const unsigned int targetVk, const unsigned int preVk)
+{
+    m_preDecorations[targetVk].append(preVk);
+    savePreDecorationsSetting(targetVk);
+    emit preDecorationsChanged();
+}
+
+void AutoKeyController::removePreDecoration(const unsigned int targetVk, const int index)
+{
+    auto it = m_preDecorations.find(targetVk);
+    if (it == m_preDecorations.end() || index < 0 || index >= it.value().size()) {
+        return;
+    }
+    it.value().remove(index);
+    if (it.value().isEmpty()) {
+        m_preDecorations.erase(it);
+    }
+    savePreDecorationsSetting(targetVk);
+    emit preDecorationsChanged();
+}
+
+void AutoKeyController::clearPreDecorations(const unsigned int targetVk)
+{
+    if (!m_preDecorations.contains(targetVk)) {
+        return;
+    }
+    m_preDecorations.remove(targetVk);
+    savePreDecorationsSetting(targetVk);
+    emit preDecorationsChanged();
+}
+
+bool AutoKeyController::isPreOnly(const unsigned int virtualKey) const
+{
+    return m_preOnlyKeys.contains(virtualKey);
+}
+
+void AutoKeyController::setPreOnly(const unsigned int virtualKey, const bool preOnly)
+{
+    if (preOnly) {
+        if (m_preOnlyKeys.contains(virtualKey)) {
+            return;
+        }
+        m_preOnlyKeys.insert(virtualKey);
+    } else {
+        if (!m_preOnlyKeys.remove(virtualKey)) {
+            return;
+        }
+    }
+    QSettings settings;
+    settings.beginGroup(QStringLiteral("preonly"));
+    if (preOnly) {
+        settings.setValue(QString::number(virtualKey), true);
+    } else {
+        settings.remove(QString::number(virtualKey));
+    }
+    settings.endGroup();
+    emit preOnlyChanged();
+}
+
+QString AutoKeyController::keyLabel(const unsigned int virtualKey) const
+{
+    return hotkeyTextForVirtualKey(virtualKey);
+}
+
+void AutoKeyController::loadPreDecorationsSetting()
+{
+    QSettings settings;
+    settings.beginGroup(QStringLiteral("decorations/pre"));
+    const QStringList keys = settings.childKeys();
+    for (const QString &key : keys) {
+        bool ok = false;
+        const unsigned int vk = key.toUInt(&ok);
+        if (!ok) {
+            continue;
+        }
+        const QVariantList list = settings.value(key).toList();
+        QVector<unsigned int> pre;
+        pre.reserve(list.size());
+        for (const QVariant &v : list) {
+            bool ok2 = false;
+            const unsigned int preVk = v.toUInt(&ok2);
+            if (ok2 && preVk != 0) {
+                pre.append(preVk);
+            }
+        }
+        if (!pre.isEmpty()) {
+            m_preDecorations[vk] = std::move(pre);
+        }
+    }
+    settings.endGroup();
+}
+
+void AutoKeyController::savePreDecorationsSetting(const unsigned int virtualKey) const
+{
+    QSettings settings;
+    settings.beginGroup(QStringLiteral("decorations/pre"));
+    const QString key = QString::number(virtualKey);
+    auto it = m_preDecorations.constFind(virtualKey);
+    if (it == m_preDecorations.constEnd() || it.value().isEmpty()) {
+        settings.remove(key);
+    } else {
+        QVariantList list;
+        list.reserve(it.value().size());
+        for (const unsigned int preVk : it.value()) {
+            list.append(preVk);
+        }
+        settings.setValue(key, list);
+    }
+    settings.endGroup();
+    settings.sync();
+}
+
+void AutoKeyController::loadPreOnlySetting()
+{
+    QSettings settings;
+    settings.beginGroup(QStringLiteral("preonly"));
+    const QStringList keys = settings.childKeys();
+    for (const QString &key : keys) {
+        bool ok = false;
+        const unsigned int vk = key.toUInt(&ok);
+        if (ok && settings.value(key).toBool()) {
+            m_preOnlyKeys.insert(vk);
+        }
+    }
+    settings.endGroup();
 }
 
 void AutoKeyController::setCapturingHotkey(const bool capturing)
@@ -216,7 +692,7 @@ void AutoKeyController::setCapturingHotkey(const bool capturing)
 void AutoKeyController::setHotkeyVirtualKey(const UINT virtualKey)
 {
     if (virtualKey == m_hotkeyVirtualKey) {
-        updateStatus(QStringLiteral("Hotkey stays on %1.").arg(hotkeyText()));
+        updateStatus(QStringLiteral("绑定热键仍为 %1。").arg(hotkeyText()));
         return;
     }
 
@@ -229,7 +705,7 @@ void AutoKeyController::setHotkeyVirtualKey(const UINT virtualKey)
     m_hotkeyVirtualKey = virtualKey;
     saveHotkeySetting();
     emit hotkeyTextChanged();
-    updateStatus(QStringLiteral("Hotkey changed to %1. %2").arg(hotkeyText(), hotkeyInstructionText()));
+    updateStatus(QStringLiteral("绑定热键已改为 %1。%2").arg(hotkeyText(), hotkeyInstructionText()));
 }
 
 void AutoKeyController::updateStatus(const QString &statusText)
@@ -244,8 +720,8 @@ void AutoKeyController::updateStatus(const QString &statusText)
 
 QString AutoKeyController::hotkeyInstructionText() const
 {
-    return QStringLiteral("Switch to the target window, then press %1 to start sending key 1 every second in background.")
-        .arg(hotkeyText());
+    return QStringLiteral("切换到魔兽窗口后按 %1 绑定窗口，最多绑定 %2 个。绑定满后，1号窗口按 1-9 会同步到其他窗口。")
+        .arg(hotkeyText()).arg(kMaxBoundWindows);
 }
 
 UINT AutoKeyController::virtualKeyFromQtKey(const int qtKey, const int qtModifiers)
@@ -455,18 +931,216 @@ QString AutoKeyController::hotkeyTextForVirtualKey(const UINT virtualKey)
     }
 }
 
-QString AutoKeyController::windowTitle(void *windowHandle) const
+QString AutoKeyController::windowTitle(HWND windowHandle) const
 {
-    const auto hwnd = static_cast<HWND>(windowHandle);
-    const int length = GetWindowTextLengthW(hwnd);
+    const int length = GetWindowTextLengthW(windowHandle);
     if (length <= 0) {
-        return QStringLiteral("Untitled Window");
+        return QStringLiteral("无标题窗口");
     }
 
     wchar_t *buffer = new wchar_t[length + 1];
     buffer[0] = L'\0';
-    GetWindowTextW(hwnd, buffer, length + 1);
+    GetWindowTextW(windowHandle, buffer, length + 1);
     const QString title = QString::fromWCharArray(buffer);
     delete[] buffer;
     return title;
+}
+
+static QString processNameForWindow(HWND hwnd)
+{
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0) {
+        return {};
+    }
+    const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) {
+        return {};
+    }
+    wchar_t buf[MAX_PATH] = {};
+    DWORD size = MAX_PATH;
+    if (!QueryFullProcessImageNameW(process, 0, buf, &size)) {
+        CloseHandle(process);
+        return {};
+    }
+    CloseHandle(process);
+    const QString path = QString::fromWCharArray(buf);
+    const int slash = path.lastIndexOf(QLatin1Char('\\'));
+    return slash >= 0 ? path.mid(slash + 1) : path;
+}
+
+struct RebindMatchItem {
+    QString targetTitle;
+    QString targetProcess;
+    HWND foundHwnd = nullptr;
+};
+
+struct RebindContext {
+    QVector<RebindMatchItem> *items = nullptr;
+    int matchedCount = 0;
+};
+
+BOOL CALLBACK AutoKeyController::enumWindowsProc(const HWND hwnd, const LPARAM lParam)
+{
+    if (!IsWindowVisible(hwnd)) {
+        return TRUE;
+    }
+    if (GetWindowTextLengthW(hwnd) == 0) {
+        return TRUE;
+    }
+
+    auto *ctx = reinterpret_cast<RebindContext *>(lParam);
+    if (!ctx || !ctx->items) {
+        return TRUE;
+    }
+
+    const QString title = [hwnd]() -> QString {
+        const int len = GetWindowTextLengthW(hwnd);
+        if (len <= 0) return {};
+        wchar_t *buf = new wchar_t[len + 1];
+        buf[0] = L'\0';
+        GetWindowTextW(hwnd, buf, len + 1);
+        QString s = QString::fromWCharArray(buf);
+        delete[] buf;
+        return s;
+    }();
+    if (title.isEmpty()) {
+        return TRUE;
+    }
+
+    const QString procName = processNameForWindow(hwnd);
+
+    for (auto &item : *ctx->items) {
+        if (item.foundHwnd != nullptr) {
+            continue;
+        }
+        if (item.targetTitle == title && item.targetProcess == procName) {
+            item.foundHwnd = hwnd;
+            ctx->matchedCount++;
+            if (ctx->matchedCount >= ctx->items->size()) {
+                return FALSE;
+            }
+            break;
+        }
+    }
+
+    return TRUE;
+}
+
+void AutoKeyController::saveBoundWindowsSetting() const
+{
+    QSettings settings;
+    settings.beginGroup(QStringLiteral("bound"));
+    settings.setValue(QStringLiteral("count"), m_boundWindows.size());
+    for (int i = 0; i < m_boundWindows.size(); ++i) {
+        const HWND hwnd = m_boundWindows.at(i);
+        settings.setValue(QStringLiteral("hwnd_%1").arg(i), reinterpret_cast<qulonglong>(hwnd));
+        settings.setValue(QStringLiteral("title_%1").arg(i), windowTitle(hwnd));
+        settings.setValue(QStringLiteral("process_%1").arg(i), processNameForWindow(hwnd));
+    }
+    settings.endGroup();
+}
+
+void AutoKeyController::loadBoundWindowsAndRebind()
+{
+    QSettings settings;
+    settings.beginGroup(QStringLiteral("bound"));
+    const int count = settings.value(QStringLiteral("count"), 0).toInt();
+    if (count <= 0) {
+        settings.endGroup();
+        return;
+    }
+
+    // 读取保存的窗口信息
+    struct SavedWindow {
+        qulonglong savedHwnd = 0;
+        QString title;
+        QString process;
+        HWND hwnd = nullptr;
+    };
+    QVector<SavedWindow> saved;
+    saved.reserve(count);
+    for (int i = 0; i < count; ++i) {
+        SavedWindow sw;
+        sw.savedHwnd = settings.value(QStringLiteral("hwnd_%1").arg(i)).toULongLong();
+        sw.title = settings.value(QStringLiteral("title_%1").arg(i)).toString();
+        sw.process = settings.value(QStringLiteral("process_%1").arg(i)).toString();
+        if (sw.title.isEmpty() || sw.process.isEmpty()) {
+            continue;
+        }
+        saved.append(sw);
+    }
+    settings.endGroup();
+
+    if (saved.isEmpty()) {
+        return;
+    }
+
+    // 第一步：用保存的 HWND 直接验证（HWND 在窗口未关闭时保持有效）
+    for (auto &sw : saved) {
+        const HWND hwnd = reinterpret_cast<HWND>(sw.savedHwnd);
+        if (hwnd && IsWindow(hwnd) && windowTitle(hwnd) == sw.title) {
+            sw.hwnd = hwnd;
+        }
+    }
+
+    // 第二步：HWND 失效的，用 EnumWindows 按标题+进程名找回
+    bool needEnum = false;
+    for (const auto &sw : saved) {
+        if (sw.hwnd == nullptr) {
+            needEnum = true;
+            break;
+        }
+    }
+    if (needEnum) {
+        // 收集需要找回的条目
+        QVector<RebindMatchItem> items;
+        for (int i = 0; i < saved.size(); ++i) {
+            if (saved[i].hwnd == nullptr) {
+                RebindMatchItem item;
+                item.targetTitle = saved[i].title;
+                item.targetProcess = saved[i].process;
+                items.append(item);
+            }
+        }
+        RebindContext ctx;
+        ctx.items = &items;
+        ctx.matchedCount = 0;
+        EnumWindows(&AutoKeyController::enumWindowsProc, reinterpret_cast<LPARAM>(&ctx));
+
+        // 把找回的结果填回
+        int itemIdx = 0;
+        for (auto &sw : saved) {
+            if (sw.hwnd == nullptr) {
+                sw.hwnd = items[itemIdx].foundHwnd;
+                ++itemIdx;
+            }
+        }
+    }
+
+    // 按保存顺序组装绑定列表
+    m_boundWindows.clear();
+    for (const auto &sw : saved) {
+        if (sw.hwnd != nullptr) {
+            m_boundWindows.append(sw.hwnd);
+        }
+    }
+
+    if (m_boundWindows.isEmpty()) {
+        return;
+    }
+
+    if (m_boundWindows.size() >= 2) {
+        m_bindingActive = false;
+        emit bindingActiveChanged();
+        emit boundCountChanged();
+        updateStatus(QStringLiteral("已自动找回 %1 个窗口并绑定，进入同步模式。")
+                         .arg(m_boundWindows.size()));
+    } else {
+        m_bindingActive = true;
+        emit bindingActiveChanged();
+        emit boundCountChanged();
+        updateStatus(QStringLiteral("已找回 %1 个窗口，还需手动绑定更多。")
+                         .arg(m_boundWindows.size()));
+    }
 }
