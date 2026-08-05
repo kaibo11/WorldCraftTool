@@ -1,8 +1,21 @@
 #include "autokeycontroller.h"
 
 #include <QCoreApplication>
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QImage>
+#include <QPainter>
+#include <QPen>
+#include <QProcess>
 #include <QRandomGenerator>
+#include <QRegularExpression>
 #include <QSettings>
+#include <QStringConverter>
+#include <QStandardPaths>
+#include <QTemporaryDir>
+#include <QTextStream>
 #include <Qt>
 
 #include <algorithm>
@@ -14,7 +27,16 @@ constexpr int kHotkeyId = 1;
 constexpr UINT kDefaultHotkeyVirtualKey = VK_NUMPAD4;
 constexpr int kMaxBoundWindows = 5;
 constexpr auto kHotkeySettingsKey = "hotkey/virtualKey";
+constexpr auto kCharacterNamesSettingsKey = "autobind/characterNames";
 constexpr auto kSyncedKeysSettingsKey = "sync/keys";
+constexpr auto kRoundRobinKeysSettingsKey = "sync/roundRobinKeys";
+
+LPARAM makeMouseLParam(const HWND target, const POINT &screenPoint)
+{
+    POINT clientPoint = screenPoint;
+    ScreenToClient(target, &clientPoint);
+    return MAKELPARAM(clientPoint.x, clientPoint.y);
+}
 
 LPARAM makeKeyLParam(const UINT virtualKey, const bool isKeyUp)
 {
@@ -26,6 +48,52 @@ LPARAM makeKeyLParam(const UINT virtualKey, const bool isKeyUp)
 
     return lParam;
 }
+
+QString safeFileName(QString value)
+{
+    value.replace(QRegularExpression(QStringLiteral("[\\\\/:*?\"<>|]")), QStringLiteral("_"));
+    value.replace(QLatin1Char(' '), QLatin1Char('_'));
+    if (value.isEmpty()) {
+        return QStringLiteral("window");
+    }
+    return value.left(60);
+}
+
+void activateWindowForCapture(const HWND hwnd)
+{
+    if (!hwnd || !IsWindow(hwnd)) {
+        return;
+    }
+
+    if (IsIconic(hwnd)) {
+        ShowWindow(hwnd, SW_RESTORE);
+    }
+
+    keybd_event(VK_MENU, 0, 0, 0);
+    keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0);
+    SetForegroundWindow(hwnd);
+    Sleep(180);
+}
+
+QImage drawRoiOverlay(const QImage &image, const QRect &roi)
+{
+    if (image.isNull()) {
+        return {};
+    }
+
+    QImage marked = image.copy();
+    if (!roi.isValid()) {
+        return marked;
+    }
+
+    QPainter painter(&marked);
+    painter.setRenderHint(QPainter::Antialiasing, false);
+    QPen pen(QColor(255, 64, 64));
+    pen.setWidth(3);
+    painter.setPen(pen);
+    painter.drawRect(roi.adjusted(1, 1, -2, -2));
+    return marked;
+}
 }
 
 AutoKeyController *AutoKeyController::s_instance = nullptr;
@@ -36,7 +104,9 @@ AutoKeyController::AutoKeyController(QObject *parent)
     s_instance = this;
 
     m_hotkeyVirtualKey = loadHotkeySetting();
+    loadCharacterNamesSetting();
     loadSyncedKeysSetting();
+    loadRoundRobinKeysSetting();
     loadPreDecorationsSetting();
     loadPreOnlySetting();
 
@@ -55,6 +125,7 @@ AutoKeyController::AutoKeyController(QObject *parent)
     }
 
     installKeyboardHook();
+    installMouseHook();
 
     m_sendTimer.setSingleShot(true);
     connect(&m_sendTimer, &QTimer::timeout, this, &AutoKeyController::processSendQueue);
@@ -73,6 +144,7 @@ AutoKeyController::~AutoKeyController()
 {
     QCoreApplication::instance()->removeNativeEventFilter(this);
     removeKeyboardHook();
+    removeMouseHook();
     UnregisterHotKey(nullptr, kHotkeyId);
     s_instance = nullptr;
 }
@@ -122,6 +194,16 @@ QString AutoKeyController::boundWindowsText() const
     return lines.join(QStringLiteral("\n"));
 }
 
+QVariantList AutoKeyController::characterNames() const
+{
+    QVariantList out;
+    out.reserve(m_characterNames.size());
+    for (const QString &name : m_characterNames) {
+        out.append(name);
+    }
+    return out;
+}
+
 void AutoKeyController::beginHotkeyCapture()
 {
     setCapturingHotkey(true);
@@ -154,6 +236,10 @@ void AutoKeyController::setHotkeyFromQtKey(const int qtKey, const int qtModifier
 void AutoKeyController::resetBindings()
 {
     m_boundWindows.clear();
+    m_activeSyncTargets.clear();
+    m_repeatTargets.clear();
+    m_repeatTimer.stop();
+    m_nextRoundRobinIndex = 1;
     m_bindingActive = true;
     emit boundCountChanged();
     emit bindingActiveChanged();
@@ -173,7 +259,8 @@ void AutoKeyController::finishBinding()
     emit bindingActiveChanged();
     saveBoundWindowsSetting();
     if (m_boundWindows.size() >= 2) {
-        updateStatus(QStringLiteral("绑定流程结束（共 %1 个窗口）。1号窗口按同步键将转发到其他窗口。").arg(m_boundWindows.size()));
+        updateStatus(QStringLiteral("绑定流程结束（共 %1 个窗口）。可在同步键设置中为每个键分别选择广播或轮询。")
+                         .arg(m_boundWindows.size()));
     } else {
         updateStatus(QStringLiteral("绑定流程结束，但绑定窗口数不足 2 个，无法同步。请重置后重新绑定。"));
     }
@@ -191,6 +278,25 @@ bool AutoKeyController::nativeEventFilter(const QByteArray &eventType, void *mes
     }
 
     return false;
+}
+
+void AutoKeyController::applyBoundWindows(const QVector<HWND> &boundWindows, const bool stopBindingWhenEnough)
+{
+    m_boundWindows = boundWindows;
+    m_activeSyncTargets.clear();
+    m_repeatTargets.clear();
+    m_repeatTimer.stop();
+    m_nextRoundRobinIndex = 1;
+
+    if (stopBindingWhenEnough && m_boundWindows.size() >= 2) {
+        m_bindingActive = false;
+    } else {
+        m_bindingActive = m_boundWindows.size() < kMaxBoundWindows;
+    }
+
+    emit boundCountChanged();
+    emit bindingActiveChanged();
+    saveBoundWindowsSetting();
 }
 
 void AutoKeyController::switchToBoundWindow(const int index)
@@ -264,6 +370,645 @@ void AutoKeyController::handleBindHotkey()
     }
 }
 
+QVector<int> AutoKeyController::allSecondaryTargetIndexes() const
+{
+    QVector<int> targets;
+    for (int i = 1; i < m_boundWindows.size(); ++i) {
+        if (IsWindow(m_boundWindows.at(i))) {
+            targets.append(i);
+        }
+    }
+    return targets;
+}
+
+QVector<int> AutoKeyController::activeTargetsForVirtualKey(const unsigned int virtualKey, const bool isPress)
+{
+    if (!m_roundRobinKeys.contains(virtualKey)) {
+        return allSecondaryTargetIndexes();
+    }
+
+    if (!isPress) {
+        const QVector<int> targets = m_activeSyncTargets.take(virtualKey);
+        return targets;
+    }
+
+    const auto existing = m_activeSyncTargets.constFind(virtualKey);
+    if (existing != m_activeSyncTargets.constEnd()) {
+        return existing.value();
+    }
+
+    const QVector<int> availableTargets = allSecondaryTargetIndexes();
+    if (availableTargets.isEmpty()) {
+        return {};
+    }
+
+    if (m_nextRoundRobinIndex < 1 || m_nextRoundRobinIndex >= m_boundWindows.size()) {
+        m_nextRoundRobinIndex = 1;
+    }
+
+    int chosenIndex = -1;
+    for (int offset = 0; offset < availableTargets.size(); ++offset) {
+        const int candidate = 1 + ((m_nextRoundRobinIndex - 1 + offset) % availableTargets.size());
+        if (availableTargets.contains(candidate)) {
+            chosenIndex = candidate;
+            break;
+        }
+    }
+
+    if (chosenIndex == -1) {
+        chosenIndex = availableTargets.first();
+    }
+
+    m_nextRoundRobinIndex = chosenIndex + 1;
+    if (m_nextRoundRobinIndex >= m_boundWindows.size()) {
+        m_nextRoundRobinIndex = 1;
+    }
+
+    const QVector<int> targets{chosenIndex};
+    m_activeSyncTargets.insert(virtualKey, targets);
+    return targets;
+}
+
+bool AutoKeyController::isValidSyncModeValue(const int mode)
+{
+    return mode == 0 || mode == 1;
+}
+
+bool AutoKeyController::isLikelyWowProcessName(const QString &processName)
+{
+    return processName.contains(QStringLiteral("wow"), Qt::CaseInsensitive);
+}
+
+QString AutoKeyController::normalizeOcrText(const QString &text)
+{
+    QString normalized;
+    normalized.reserve(text.size());
+    for (const QChar ch : text.toLower()) {
+        if (ch.isLetterOrNumber()) {
+            normalized.append(ch);
+        }
+    }
+    return normalized;
+}
+
+QRect AutoKeyController::autoBindNameRegion(const QSize &imageSize)
+{
+    const int width = imageSize.width();
+    const int height = imageSize.height();
+    const int x = static_cast<int>(width * 0.28);
+    const int y = static_cast<int>(height * 0.63);
+    const int w = static_cast<int>(width * 0.22);
+    const int h = static_cast<int>(height * 0.12);
+    return QRect(x, y, w, h).intersected(QRect(QPoint(0, 0), imageSize));
+}
+
+QString AutoKeyController::processNameForWindow(const HWND hwnd)
+{
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0) {
+        return {};
+    }
+    const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) {
+        return {};
+    }
+    wchar_t buf[MAX_PATH] = {};
+    DWORD size = MAX_PATH;
+    if (!QueryFullProcessImageNameW(process, 0, buf, &size)) {
+        CloseHandle(process);
+        return {};
+    }
+    CloseHandle(process);
+    const QString path = QString::fromWCharArray(buf);
+    const int slash = path.lastIndexOf(QLatin1Char('\\'));
+    return slash >= 0 ? path.mid(slash + 1) : path;
+}
+
+QImage AutoKeyController::captureWindowClientImage(const HWND hwnd)
+{
+    RECT rect = {};
+    if (!GetClientRect(hwnd, &rect)) {
+        return {};
+    }
+
+    const int width = rect.right - rect.left;
+    const int height = rect.bottom - rect.top;
+    if (width <= 0 || height <= 0) {
+        return {};
+    }
+
+    const HDC windowDc = GetDC(hwnd);
+    if (!windowDc) {
+        return {};
+    }
+
+    const HDC memoryDc = CreateCompatibleDC(windowDc);
+    if (!memoryDc) {
+        ReleaseDC(hwnd, windowDc);
+        return {};
+    }
+
+    BITMAPINFO bitmapInfo = {};
+    bitmapInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bitmapInfo.bmiHeader.biWidth = width;
+    bitmapInfo.bmiHeader.biHeight = -height;
+    bitmapInfo.bmiHeader.biPlanes = 1;
+    bitmapInfo.bmiHeader.biBitCount = 32;
+    bitmapInfo.bmiHeader.biCompression = BI_RGB;
+
+    void *bits = nullptr;
+    const HBITMAP bitmap = CreateDIBSection(windowDc, &bitmapInfo, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bitmap || !bits) {
+        DeleteDC(memoryDc);
+        ReleaseDC(hwnd, windowDc);
+        return {};
+    }
+
+    const HGDIOBJ oldBitmap = SelectObject(memoryDc, bitmap);
+    bool copied = PrintWindow(hwnd, memoryDc, PW_CLIENTONLY);
+    if (!copied) {
+        copied = BitBlt(memoryDc, 0, 0, width, height, windowDc, 0, 0, SRCCOPY | CAPTUREBLT);
+    }
+
+    QImage image;
+    if (copied) {
+        image = QImage(static_cast<const uchar *>(bits), width, height, width * 4, QImage::Format_ARGB32).copy();
+    }
+
+    SelectObject(memoryDc, oldBitmap);
+    DeleteObject(bitmap);
+    DeleteDC(memoryDc);
+    ReleaseDC(hwnd, windowDc);
+    return image;
+}
+
+QImage AutoKeyController::captureWindowClientImageFromScreen(const HWND hwnd)
+{
+    RECT clientRect = {};
+    if (!GetClientRect(hwnd, &clientRect)) {
+        return {};
+    }
+
+    POINT topLeft{clientRect.left, clientRect.top};
+    POINT bottomRight{clientRect.right, clientRect.bottom};
+    if (!ClientToScreen(hwnd, &topLeft) || !ClientToScreen(hwnd, &bottomRight)) {
+        return {};
+    }
+
+    const int width = bottomRight.x - topLeft.x;
+    const int height = bottomRight.y - topLeft.y;
+    if (width <= 0 || height <= 0) {
+        return {};
+    }
+
+    const HDC screenDc = GetDC(nullptr);
+    if (!screenDc) {
+        return {};
+    }
+
+    const HDC memoryDc = CreateCompatibleDC(screenDc);
+    if (!memoryDc) {
+        ReleaseDC(nullptr, screenDc);
+        return {};
+    }
+
+    BITMAPINFO bitmapInfo = {};
+    bitmapInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bitmapInfo.bmiHeader.biWidth = width;
+    bitmapInfo.bmiHeader.biHeight = -height;
+    bitmapInfo.bmiHeader.biPlanes = 1;
+    bitmapInfo.bmiHeader.biBitCount = 32;
+    bitmapInfo.bmiHeader.biCompression = BI_RGB;
+
+    void *bits = nullptr;
+    const HBITMAP bitmap = CreateDIBSection(screenDc, &bitmapInfo, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bitmap || !bits) {
+        DeleteDC(memoryDc);
+        ReleaseDC(nullptr, screenDc);
+        return {};
+    }
+
+    const HGDIOBJ oldBitmap = SelectObject(memoryDc, bitmap);
+    const bool copied = BitBlt(memoryDc, 0, 0, width, height, screenDc, topLeft.x, topLeft.y, SRCCOPY | CAPTUREBLT);
+
+    QImage image;
+    if (copied) {
+        image = QImage(static_cast<const uchar *>(bits), width, height, width * 4, QImage::Format_ARGB32).copy();
+    }
+
+    SelectObject(memoryDc, oldBitmap);
+    DeleteObject(bitmap);
+    DeleteDC(memoryDc);
+    ReleaseDC(nullptr, screenDc);
+    return image;
+}
+
+void AutoKeyController::loadRoundRobinKeysSetting()
+{
+    const QSettings settings;
+    const QVariantList list = settings.value(QLatin1String(kRoundRobinKeysSettingsKey)).toList();
+    for (const QVariant &v : list) {
+        bool ok = false;
+        const unsigned int vk = v.toUInt(&ok);
+        if (ok && vk != 0) {
+            m_roundRobinKeys.insert(vk);
+        }
+    }
+}
+
+QString AutoKeyController::characterName(const int index) const
+{
+    if (index < 0 || index >= m_characterNames.size()) {
+        return {};
+    }
+    return m_characterNames.at(index);
+}
+
+void AutoKeyController::setCharacterName(const int index, const QString &name)
+{
+    if (index < 0 || index >= m_characterNames.size()) {
+        return;
+    }
+
+    const QString trimmed = name.trimmed();
+    if (m_characterNames.at(index) == trimmed) {
+        return;
+    }
+
+    m_characterNames[index] = trimmed;
+    saveCharacterNamesSetting();
+    emit characterNamesChanged();
+}
+
+void AutoKeyController::autoBindWindows()
+{
+    bool hasConfiguredName = false;
+    for (const QString &name : m_characterNames) {
+        if (!name.trimmed().isEmpty()) {
+            hasConfiguredName = true;
+            break;
+        }
+    }
+
+    if (!hasConfiguredName) {
+        updateStatus(QStringLiteral("请先填写至少一个角色名，再执行一键绑定。"));
+        return;
+    }
+
+    QString scanError;
+    const QVector<AutoBindScanItem> items = collectAutoBindScanItems(&scanError);
+    if (items.isEmpty()) {
+        updateStatus(scanError.isEmpty()
+                         ? QStringLiteral("未找到可识别的魔兽窗口。")
+                         : scanError);
+        return;
+    }
+
+    QVector<HWND> matchedWindows(m_characterNames.size(), nullptr);
+    QStringList unmatchedNames;
+
+    for (const AutoBindScanItem &item : items) {
+        if (item.normalizedText.isEmpty()) {
+            continue;
+        }
+
+        for (int i = 0; i < m_characterNames.size(); ++i) {
+            if (matchedWindows.at(i) != nullptr) {
+                continue;
+            }
+
+            const QString expected = m_characterNames.at(i).trimmed();
+            if (expected.isEmpty()) {
+                continue;
+            }
+
+            const QString expectedNormalized = normalizeOcrText(expected);
+            if (expectedNormalized.isEmpty()) {
+                continue;
+            }
+
+            if (item.normalizedText.contains(expectedNormalized) || expectedNormalized.contains(item.normalizedText)) {
+                matchedWindows[i] = item.hwnd;
+                break;
+            }
+        }
+    }
+
+    QVector<HWND> boundWindows;
+    boundWindows.reserve(m_characterNames.size());
+    for (int i = 0; i < m_characterNames.size(); ++i) {
+        const QString expected = m_characterNames.at(i).trimmed();
+        if (expected.isEmpty()) {
+            continue;
+        }
+
+        const HWND matched = matchedWindows.at(i);
+        if (matched != nullptr) {
+            boundWindows.append(matched);
+        } else {
+            unmatchedNames.append(expected);
+        }
+    }
+
+    if (boundWindows.isEmpty()) {
+        updateStatus(QStringLiteral("一键绑定失败：没有识别到任何目标角色名。\n未找到角色：%1\n请点击“测试识别”或“导出识别截图”查看当前截图与 OCR 结果。")
+                         .arg(unmatchedNames.isEmpty()
+                                  ? QStringLiteral("(未填写角色名)")
+                                  : unmatchedNames.join(QStringLiteral("、"))));
+        return;
+    }
+
+    applyBoundWindows(boundWindows, true);
+
+    if (unmatchedNames.isEmpty()) {
+        updateStatus(QStringLiteral("一键绑定完成，已按角色名顺序绑定 %1 个窗口。").arg(int(boundWindows.size())));
+    } else {
+        updateStatus(QStringLiteral("一键绑定完成，成功 %1 个。\n未找到角色：%2")
+                         .arg(int(boundWindows.size()))
+                         .arg(unmatchedNames.join(QStringLiteral("、"))));
+    }
+}
+
+void AutoKeyController::testAutoBindRecognition()
+{
+    QString scanError;
+    const QVector<AutoBindScanItem> items = collectAutoBindScanItems(false, &scanError);
+    if (items.isEmpty()) {
+        updateStatus(scanError.isEmpty()
+                         ? QStringLiteral("测试识别失败：没有找到可识别的魔兽窗口。")
+                         : scanError);
+        return;
+    }
+
+    QStringList lines;
+    lines.reserve(items.size());
+    for (int i = 0; i < items.size(); ++i) {
+        const AutoBindScanItem &item = items.at(i);
+        const QString recognized = item.recognizedText.isEmpty()
+            ? QStringLiteral("(空)")
+            : item.recognizedText.simplified();
+        lines.append(QStringLiteral("%1. %2 -> %3")
+                         .arg(i + 1)
+                         .arg(item.windowTitle.isEmpty() ? QStringLiteral("无标题窗口") : item.windowTitle)
+                         .arg(recognized));
+    }
+
+    updateStatus(QStringLiteral("测试识别完成，共扫描 %1 个窗口：\n%2")
+                     .arg(items.size())
+                     .arg(lines.join(QStringLiteral("\n"))));
+}
+
+void AutoKeyController::testAutoBindRecognitionForeground()
+{
+    QString scanError;
+    const QVector<AutoBindScanItem> items = collectAutoBindScanItems(true, &scanError);
+    if (items.isEmpty()) {
+        updateStatus(scanError.isEmpty()
+                         ? QStringLiteral("前台测试识别失败：没有找到可识别的魔兽窗口。")
+                         : scanError);
+        return;
+    }
+
+    QStringList lines;
+    lines.reserve(items.size());
+    for (int i = 0; i < items.size(); ++i) {
+        const AutoBindScanItem &item = items.at(i);
+        const QString recognized = item.recognizedText.isEmpty()
+            ? QStringLiteral("(空)")
+            : item.recognizedText.simplified();
+        lines.append(QStringLiteral("%1. %2 -> %3")
+                         .arg(i + 1)
+                         .arg(item.windowTitle.isEmpty() ? QStringLiteral("无标题窗口") : item.windowTitle)
+                         .arg(recognized));
+    }
+
+    updateStatus(QStringLiteral("前台测试识别完成，共扫描 %1 个窗口：\n%2")
+                     .arg(items.size())
+                     .arg(lines.join(QStringLiteral("\n"))));
+}
+
+void AutoKeyController::exportAutoBindDebug()
+{
+    QString scanError;
+    const QVector<AutoBindScanItem> items = collectAutoBindScanItems(false, &scanError);
+    if (items.isEmpty()) {
+        updateStatus(scanError.isEmpty()
+                         ? QStringLiteral("导出失败：没有找到可识别的魔兽窗口。")
+                         : scanError);
+        return;
+    }
+
+    const QString folderPath = exportAutoBindDebugFiles(items);
+    if (folderPath.isEmpty()) {
+        updateStatus(QStringLiteral("导出失败：无法创建调试目录或写入文件。"));
+        return;
+    }
+
+    updateStatus(QStringLiteral("已导出识别截图、ROI 红框标注与 OCR 结果：%1").arg(folderPath));
+}
+
+void AutoKeyController::saveRoundRobinKeysSetting() const
+{
+    QSettings settings;
+    QVariantList list;
+    list.reserve(m_roundRobinKeys.size());
+    for (const unsigned int vk : m_roundRobinKeys) {
+        list.append(vk);
+    }
+    settings.setValue(QLatin1String(kRoundRobinKeysSettingsKey), list);
+    settings.sync();
+}
+
+void AutoKeyController::loadCharacterNamesSetting()
+{
+    const QSettings settings;
+    const QVariantList list = settings.value(QLatin1String(kCharacterNamesSettingsKey)).toList();
+
+    m_characterNames.clear();
+    m_characterNames.reserve(kMaxBoundWindows);
+    for (int i = 0; i < kMaxBoundWindows; ++i) {
+        if (i < list.size()) {
+            m_characterNames.append(list.at(i).toString().trimmed());
+        } else {
+            m_characterNames.append(QString());
+        }
+    }
+}
+
+void AutoKeyController::saveCharacterNamesSetting() const
+{
+    QSettings settings;
+    QVariantList list;
+    list.reserve(m_characterNames.size());
+    for (const QString &name : m_characterNames) {
+        list.append(name.trimmed());
+    }
+    settings.setValue(QLatin1String(kCharacterNamesSettingsKey), list);
+    settings.sync();
+}
+
+QVector<AutoBindScanItem> AutoKeyController::collectAutoBindScanItems(const bool useForegroundCapture,
+                                                                      QString *errorMessage) const
+{
+    struct EnumContext {
+        QVector<HWND> *windows = nullptr;
+    };
+
+    auto enumProc = [](const HWND hwnd, const LPARAM lParam) -> BOOL {
+        if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) {
+            return TRUE;
+        }
+
+        const QString processName = AutoKeyController::processNameForWindow(hwnd);
+        if (!AutoKeyController::isLikelyWowProcessName(processName)) {
+            return TRUE;
+        }
+
+        auto *ctx = reinterpret_cast<EnumContext *>(lParam);
+        if (!ctx || !ctx->windows) {
+            return TRUE;
+        }
+
+        ctx->windows->append(hwnd);
+        return TRUE;
+    };
+
+    QVector<HWND> windows;
+    EnumContext ctx;
+    ctx.windows = &windows;
+    EnumWindows(enumProc, reinterpret_cast<LPARAM>(&ctx));
+
+    if (windows.isEmpty()) {
+        if (errorMessage) {
+            *errorMessage = QStringLiteral("未找到可识别的魔兽窗口。请确认魔兽窗口未最小化，并且正在以窗口化或无边框模式运行。");
+        }
+        return {};
+    }
+
+    QVector<AutoBindScanItem> items;
+    items.reserve(windows.size());
+    const HWND previousForeground = useForegroundCapture ? GetForegroundWindow() : nullptr;
+    for (const HWND hwnd : windows) {
+        items.append(scanWindowForAutoBind(hwnd, useForegroundCapture));
+    }
+
+    if (useForegroundCapture && previousForeground && IsWindow(previousForeground)) {
+        activateWindowForCapture(previousForeground);
+    }
+
+    return items;
+}
+
+QString AutoKeyController::exportAutoBindDebugFiles(const QVector<AutoBindScanItem> &items) const
+{
+    const QString baseDir = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
+    if (baseDir.isEmpty()) {
+        return {};
+    }
+
+    const QString folderPath = QDir(baseDir).filePath(
+        QStringLiteral("worldcraftautobind_debug_%1")
+            .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss"))));
+
+    QDir dir;
+    if (!dir.mkpath(folderPath)) {
+        return {};
+    }
+
+    QFile summaryFile(QDir(folderPath).filePath(QStringLiteral("summary.txt")));
+    if (!summaryFile.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        return {};
+    }
+
+    QTextStream stream(&summaryFile);
+    stream.setEncoding(QStringConverter::Utf8);
+    stream << "AutoBind Debug Export\n";
+    stream << "Count: " << items.size() << "\n\n";
+
+    for (int i = 0; i < items.size(); ++i) {
+        const AutoBindScanItem &item = items.at(i);
+        const QString prefix = QStringLiteral("%1_%2")
+                                   .arg(i + 1, 2, 10, QLatin1Char('0'))
+                                   .arg(safeFileName(item.windowTitle));
+        const QString fullPath = QDir(folderPath).filePath(prefix + QStringLiteral("_full.png"));
+        const QString markedPath = QDir(folderPath).filePath(prefix + QStringLiteral("_full_marked.png"));
+        const QString roiPath = QDir(folderPath).filePath(prefix + QStringLiteral("_roi.png"));
+        const QString textPath = QDir(folderPath).filePath(prefix + QStringLiteral("_ocr.txt"));
+
+        if (!item.fullImage.isNull()) {
+            item.fullImage.save(fullPath);
+            drawRoiOverlay(item.fullImage, item.roiRect).save(markedPath);
+        }
+        if (!item.roiImage.isNull()) {
+            item.roiImage.save(roiPath);
+        }
+
+        QFile textFile(textPath);
+        if (textFile.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            QTextStream textStream(&textFile);
+            textStream.setEncoding(QStringConverter::Utf8);
+            textStream << item.recognizedText;
+        }
+
+        stream << "[" << (i + 1) << "]\n";
+        stream << "Title: " << item.windowTitle << "\n";
+        stream << "Process: " << item.processName << "\n";
+        stream << "Recognized: " << item.recognizedText << "\n";
+        stream << "Normalized: " << item.normalizedText << "\n";
+        stream << "FullImage: " << QFileInfo(fullPath).fileName() << "\n";
+        stream << "MarkedImage: " << QFileInfo(markedPath).fileName() << "\n";
+        stream << "RoiImage: " << QFileInfo(roiPath).fileName() << "\n";
+        stream << "RoiRect: " << item.roiRect.x() << "," << item.roiRect.y()
+               << "," << item.roiRect.width() << "," << item.roiRect.height() << "\n";
+        stream << "TextFile: " << QFileInfo(textPath).fileName() << "\n\n";
+    }
+
+    return folderPath;
+}
+
+AutoBindScanItem AutoKeyController::scanWindowForAutoBind(const HWND hwnd, const bool useForegroundCapture) const
+{
+    AutoBindScanItem item;
+    item.hwnd = hwnd;
+    item.windowTitle = windowTitle(hwnd);
+    item.processName = processNameForWindow(hwnd);
+    if (useForegroundCapture) {
+        activateWindowForCapture(hwnd);
+        item.fullImage = captureWindowClientImageFromScreen(hwnd);
+    } else {
+        item.fullImage = captureWindowClientImage(hwnd);
+    }
+    if (item.fullImage.isNull()) {
+        return item;
+    }
+
+    item.roiRect = autoBindNameRegion(item.fullImage.size());
+    if (!item.roiRect.isValid()) {
+        return item;
+    }
+
+    item.roiImage = item.fullImage.copy(item.roiRect).convertToFormat(QImage::Format_ARGB32);
+    QImage ocrImage = item.roiImage.scaled(item.roiImage.width() * 3,
+                                           item.roiImage.height() * 3,
+                                           Qt::KeepAspectRatio,
+                                           Qt::SmoothTransformation);
+
+    QTemporaryDir tempDir;
+    if (!tempDir.isValid()) {
+        return item;
+    }
+
+    const QString imagePath = QDir(tempDir.path()).filePath(QStringLiteral("ocr_target.png"));
+    if (!ocrImage.save(imagePath)) {
+        return item;
+    }
+
+    item.recognizedText = recognizeTextFromImageFile(imagePath);
+    item.normalizedText = normalizeOcrText(item.recognizedText);
+    return item;
+}
+
 void AutoKeyController::installKeyboardHook()
 {
     if (m_keyboardHook != nullptr) {
@@ -272,11 +1017,27 @@ void AutoKeyController::installKeyboardHook()
     m_keyboardHook = SetWindowsHookExW(WH_KEYBOARD_LL, lowLevelKeyboardProc, GetModuleHandleW(nullptr), 0);
 }
 
+void AutoKeyController::installMouseHook()
+{
+    if (m_mouseHook != nullptr) {
+        return;
+    }
+    m_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, lowLevelMouseProc, GetModuleHandleW(nullptr), 0);
+}
+
 void AutoKeyController::removeKeyboardHook()
 {
     if (m_keyboardHook != nullptr) {
         UnhookWindowsHookEx(m_keyboardHook);
         m_keyboardHook = nullptr;
+    }
+}
+
+void AutoKeyController::removeMouseHook()
+{
+    if (m_mouseHook != nullptr) {
+        UnhookWindowsHookEx(m_mouseHook);
+        m_mouseHook = nullptr;
     }
 }
 
@@ -295,28 +1056,95 @@ void AutoKeyController::forwardKeyToBoundWindows(const unsigned int virtualKey, 
         return;
     }
 
+    QVector<int> targetIndexes;
+    if (isKeyDown) {
+        targetIndexes = activeTargetsForVirtualKey(virtualKey, true);
+    } else if (isKeyUp) {
+        targetIndexes = activeTargetsForVirtualKey(virtualKey, false);
+    }
+
+    if (targetIndexes.isEmpty()) {
+        return;
+    }
+
     const bool preOnly = m_preOnlyKeys.contains(virtualKey);
 
     if (isKeyDown) {
         auto preIt = m_preDecorations.constFind(virtualKey);
         if (preIt != m_preDecorations.constEnd()) {
             for (const unsigned int preVk : preIt.value()) {
-                enqueueBroadcast(preVk, true, 150);   // 前置键 keydown，按住至少 150ms
-                enqueueBroadcast(preVk, false, 0);    // 前置键 keyup
+                enqueueBroadcast(preVk, true, targetIndexes, 150);   // 前置键 keydown，按住至少 150ms
+                enqueueBroadcast(preVk, false, targetIndexes, 0);    // 前置键 keyup
             }
         }
         if (!preOnly) {
-            enqueueBroadcast(virtualKey, true, 0);   // 原按键 keydown
+            enqueueBroadcast(virtualKey, true, targetIndexes, 0);   // 原按键 keydown
         }
     }
     if (isKeyUp && !preOnly) {
-        enqueueBroadcast(virtualKey, false, 0);  // 原按键 keyup
+        enqueueBroadcast(virtualKey, false, targetIndexes, 0);  // 原按键 keyup
     }
 }
 
-void AutoKeyController::enqueueBroadcast(const unsigned int virtualKey, const bool isKeyDown, const int minDelayAfterMs)
+void AutoKeyController::forwardMouseToBoundWindows(const unsigned int virtualKey, const bool isButtonDown, const POINT screenPoint)
 {
-    m_sendQueue.enqueue(SendTask{virtualKey, isKeyDown, minDelayAfterMs});
+    if (!m_syncEnabled || m_bindingActive || m_boundWindows.size() < 2) {
+        return;
+    }
+
+    if (!m_syncedKeys.contains(virtualKey)) {
+        return;
+    }
+
+    const HWND foregroundWindow = GetForegroundWindow();
+    if (foregroundWindow != m_boundWindows.first()) {
+        return;
+    }
+
+    const QVector<int> targetIndexes = activeTargetsForVirtualKey(virtualKey, isButtonDown);
+    if (targetIndexes.isEmpty()) {
+        return;
+    }
+
+    for (const int targetIndex : targetIndexes) {
+        if (targetIndex <= 0 || targetIndex >= m_boundWindows.size()) {
+            continue;
+        }
+
+        const HWND target = m_boundWindows.at(targetIndex);
+        if (!IsWindow(target)) {
+            continue;
+        }
+
+        const LPARAM lParam = makeMouseLParam(target, screenPoint);
+        switch (virtualKey) {
+        case VK_MBUTTON:
+            PostMessageW(target,
+                         isButtonDown ? WM_MBUTTONDOWN : WM_MBUTTONUP,
+                         isButtonDown ? MK_MBUTTON : 0,
+                         lParam);
+            break;
+        case VK_XBUTTON1:
+            PostMessageW(target,
+                         isButtonDown ? WM_XBUTTONDOWN : WM_XBUTTONUP,
+                         MAKEWPARAM(0, XBUTTON1),
+                         lParam);
+            break;
+        case VK_XBUTTON2:
+            PostMessageW(target,
+                         isButtonDown ? WM_XBUTTONDOWN : WM_XBUTTONUP,
+                         MAKEWPARAM(0, XBUTTON2),
+                         lParam);
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+void AutoKeyController::enqueueBroadcast(const unsigned int virtualKey, const bool isKeyDown, const QVector<int> &targetIndexes, const int minDelayAfterMs)
+{
+    m_sendQueue.enqueue(SendTask{virtualKey, isKeyDown, targetIndexes, minDelayAfterMs});
     if (!m_sendTimer.isActive()) {
         processSendQueue();
     }
@@ -332,8 +1160,12 @@ void AutoKeyController::processSendQueue()
     }
 
     const SendTask task = m_sendQueue.dequeue();
-    for (int i = 1; i < m_boundWindows.size(); ++i) {
-        const HWND target = m_boundWindows.at(i);
+    for (const int targetIndex : task.targetIndexes) {
+        if (targetIndex <= 0 || targetIndex >= m_boundWindows.size()) {
+            continue;
+        }
+
+        const HWND target = m_boundWindows.at(targetIndex);
         if (!IsWindow(target)) {
             continue;
         }
@@ -351,6 +1183,7 @@ void AutoKeyController::processSendQueue()
         // 前置键按住期间持续重发 keydown，模拟 Windows 自动重复
         if (task.isKeyDown && task.minDelayAfterMs > 0) {
             m_repeatKey = task.virtualKey;
+            m_repeatTargets = task.targetIndexes;
             m_repeatTimer.start();
         }
 
@@ -360,8 +1193,12 @@ void AutoKeyController::processSendQueue()
 
 void AutoKeyController::onRepeatTimeout()
 {
-    for (int i = 1; i < m_boundWindows.size(); ++i) {
-        const HWND target = m_boundWindows.at(i);
+    for (const int targetIndex : m_repeatTargets) {
+        if (targetIndex <= 0 || targetIndex >= m_boundWindows.size()) {
+            continue;
+        }
+
+        const HWND target = m_boundWindows.at(targetIndex);
         if (!IsWindow(target)) {
             continue;
         }
@@ -391,10 +1228,11 @@ LRESULT CALLBACK AutoKeyController::lowLevelKeyboardProc(const int code, const W
         // Numpad 1-5 切换到对应绑定窗口
         if (vk >= VK_NUMPAD1 && vk <= VK_NUMPAD5) {
             const bool isKeyDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
-            if (isKeyDown) {
+            if (isKeyDown && s_instance->m_syncEnabled) {
                 s_instance->switchToBoundWindow(static_cast<int>(vk - VK_NUMPAD1));
+                return 1; // 仅同步开启时拦截，不传给游戏
             }
-            return 1; // 拦截，不传给游戏
+            return CallNextHookEx(nullptr, code, wParam, lParam);
         }
 
         if (s_instance->m_syncedKeys.contains(vk)) {
@@ -417,6 +1255,45 @@ LRESULT CALLBACK AutoKeyController::lowLevelKeyboardProc(const int code, const W
             }
         }
     }
+    return CallNextHookEx(nullptr, code, wParam, lParam);
+}
+
+LRESULT CALLBACK AutoKeyController::lowLevelMouseProc(const int code, const WPARAM wParam, const LPARAM lParam)
+{
+    if (code == HC_ACTION && s_instance != nullptr) {
+        const auto *mouse = reinterpret_cast<const MSLLHOOKSTRUCT *>(lParam);
+
+        UINT virtualKey = 0;
+        bool isButtonDown = false;
+        bool handled = true;
+
+        switch (wParam) {
+        case WM_MBUTTONDOWN:
+            virtualKey = VK_MBUTTON;
+            isButtonDown = true;
+            break;
+        case WM_MBUTTONUP:
+            virtualKey = VK_MBUTTON;
+            isButtonDown = false;
+            break;
+        case WM_XBUTTONDOWN:
+            virtualKey = HIWORD(mouse->mouseData) == XBUTTON2 ? VK_XBUTTON2 : VK_XBUTTON1;
+            isButtonDown = true;
+            break;
+        case WM_XBUTTONUP:
+            virtualKey = HIWORD(mouse->mouseData) == XBUTTON2 ? VK_XBUTTON2 : VK_XBUTTON1;
+            isButtonDown = false;
+            break;
+        default:
+            handled = false;
+            break;
+        }
+
+        if (handled) {
+            s_instance->forwardMouseToBoundWindows(virtualKey, isButtonDown, mouse->pt);
+        }
+    }
+
     return CallNextHookEx(nullptr, code, wParam, lParam);
 }
 
@@ -475,7 +1352,9 @@ QString AutoKeyController::syncedKeysDisplay() const
     QStringList parts;
     parts.reserve(keys.size());
     for (const unsigned int vk : keys) {
-        parts.append(hotkeyTextForVirtualKey(vk));
+        parts.append(QStringLiteral("%1(%2)")
+                         .arg(hotkeyTextForVirtualKey(vk))
+                         .arg(syncModeTextForValue(keySyncMode(vk))));
     }
     return parts.join(QStringLiteral(", "));
 }
@@ -483,6 +1362,37 @@ QString AutoKeyController::syncedKeysDisplay() const
 bool AutoKeyController::isSynced(const unsigned int virtualKey) const
 {
     return m_syncedKeys.contains(virtualKey);
+}
+
+int AutoKeyController::keySyncMode(const unsigned int virtualKey) const
+{
+    return m_roundRobinKeys.contains(virtualKey) ? 1 : 0;
+}
+
+void AutoKeyController::toggleKeySyncMode(const unsigned int virtualKey)
+{
+    if (!m_syncedKeys.contains(virtualKey)) {
+        return;
+    }
+
+    const int nextMode = keySyncMode(virtualKey) == 1 ? 0 : 1;
+    if (nextMode == 1) {
+        m_roundRobinKeys.insert(virtualKey);
+    } else {
+        m_roundRobinKeys.remove(virtualKey);
+    }
+
+    m_activeSyncTargets.remove(virtualKey);
+    if (m_repeatKey == virtualKey) {
+        m_repeatTargets.clear();
+        m_repeatTimer.stop();
+    }
+    m_nextRoundRobinIndex = 1;
+    saveRoundRobinKeysSetting();
+    emit syncedKeysChanged();
+    updateStatus(QStringLiteral("按键 %1 已切换为%2。")
+                     .arg(hotkeyTextForVirtualKey(virtualKey))
+                     .arg(syncModeTextForValue(nextMode)));
 }
 
 void AutoKeyController::toggleSyncedKey(const unsigned int virtualKey)
@@ -501,9 +1411,16 @@ void AutoKeyController::setSynced(const unsigned int virtualKey, const bool sync
         m_syncedKeys.insert(virtualKey);
     } else {
         m_syncedKeys.remove(virtualKey);
+        m_roundRobinKeys.remove(virtualKey);
+        m_activeSyncTargets.remove(virtualKey);
+        if (m_repeatKey == virtualKey) {
+            m_repeatTargets.clear();
+            m_repeatTimer.stop();
+        }
     }
 
     saveSyncedKeysSetting();
+    saveRoundRobinKeysSetting();
     emit syncedKeysChanged();
 }
 
@@ -720,7 +1637,7 @@ void AutoKeyController::updateStatus(const QString &statusText)
 
 QString AutoKeyController::hotkeyInstructionText() const
 {
-    return QStringLiteral("切换到魔兽窗口后按 %1 绑定窗口，最多绑定 %2 个。绑定满后，1号窗口按 1-9 会同步到其他窗口。")
+    return QStringLiteral("切换到魔兽窗口后按 %1 绑定窗口，最多绑定 %2 个。每个同步键都可单独设置为广播或轮询。")
         .arg(hotkeyText()).arg(kMaxBoundWindows);
 }
 
@@ -916,6 +1833,12 @@ QString AutoKeyController::hotkeyTextForVirtualKey(const UINT virtualKey)
         return QStringLiteral("Numpad 8");
     case VK_NUMPAD9:
         return QStringLiteral("Numpad 9");
+    case VK_MBUTTON:
+        return QStringLiteral("鼠标中键");
+    case VK_XBUTTON1:
+        return QStringLiteral("鼠标侧键1");
+    case VK_XBUTTON2:
+        return QStringLiteral("鼠标侧键2");
     case VK_MULTIPLY:
         return QStringLiteral("Numpad *");
     case VK_ADD:
@@ -931,6 +1854,13 @@ QString AutoKeyController::hotkeyTextForVirtualKey(const UINT virtualKey)
     }
 }
 
+QString AutoKeyController::syncModeTextForValue(const int mode)
+{
+    return mode == 1
+        ? QStringLiteral("轮询")
+        : QStringLiteral("广播");
+}
+
 QString AutoKeyController::windowTitle(HWND windowHandle) const
 {
     const int length = GetWindowTextLengthW(windowHandle);
@@ -944,29 +1874,6 @@ QString AutoKeyController::windowTitle(HWND windowHandle) const
     const QString title = QString::fromWCharArray(buffer);
     delete[] buffer;
     return title;
-}
-
-static QString processNameForWindow(HWND hwnd)
-{
-    DWORD pid = 0;
-    GetWindowThreadProcessId(hwnd, &pid);
-    if (pid == 0) {
-        return {};
-    }
-    const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!process) {
-        return {};
-    }
-    wchar_t buf[MAX_PATH] = {};
-    DWORD size = MAX_PATH;
-    if (!QueryFullProcessImageNameW(process, 0, buf, &size)) {
-        CloseHandle(process);
-        return {};
-    }
-    CloseHandle(process);
-    const QString path = QString::fromWCharArray(buf);
-    const int slash = path.lastIndexOf(QLatin1Char('\\'));
-    return slash >= 0 ? path.mid(slash + 1) : path;
 }
 
 struct RebindMatchItem {
@@ -1143,4 +2050,92 @@ void AutoKeyController::loadBoundWindowsAndRebind()
         updateStatus(QStringLiteral("已找回 %1 个窗口，还需手动绑定更多。")
                          .arg(m_boundWindows.size()));
     }
+}
+
+QString AutoKeyController::recognizeTextFromImageFile(const QString &imagePath) const
+{
+    QProcess process;
+    QString escapedImagePath = QDir::toNativeSeparators(imagePath);
+    escapedImagePath.replace(QLatin1Char('\''), QStringLiteral("''"));
+
+    QStringList arguments;
+    arguments << QStringLiteral("-ExecutionPolicy")
+              << QStringLiteral("Bypass")
+              << QStringLiteral("-NoProfile")
+              << QStringLiteral("-NonInteractive")
+              << QStringLiteral("-Command")
+              << QStringLiteral(
+                     "$ErrorActionPreference='Stop';"
+                     "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+                     "Add-Type -AssemblyName System.Runtime.WindowsRuntime | Out-Null;"
+                     "$imagePath='%1';"
+                     "$asyncOperationAsTask=[System.WindowsRuntimeSystemExtensions].GetMethods() | "
+                     "Where-Object { "
+                     "  $_.Name -eq 'AsTask' -and $_.IsGenericMethodDefinition "
+                     "  -and $_.GetGenericArguments().Count -eq 1 -and $_.GetParameters().Count -eq 1 "
+                     "  -and $_.ToString().Contains('IAsyncOperation') "
+                     "  -and -not $_.ToString().Contains('WithProgress') } | "
+                     "Select-Object -First 1;"
+                     "if ($null -eq $asyncOperationAsTask) { throw 'Failed to resolve System.WindowsRuntimeSystemExtensions.AsTask<T>.'; }"
+                     "function AwaitOperation($op, $resultType) {"
+                     "  if ($null -eq $op) { return $null; }"
+                     "  $method=$asyncOperationAsTask.MakeGenericMethod($resultType);"
+                     "  $task=$method.Invoke($null, @($op));"
+                     "  return $task.GetAwaiter().GetResult();"
+                     "};"
+                     "$storageFileType=[Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime];"
+                     "$streamType=[Windows.Storage.Streams.IRandomAccessStream,Windows.Storage.Streams,ContentType=WindowsRuntime];"
+                     "$decoderType=[Windows.Graphics.Imaging.BitmapDecoder,Windows.Graphics.Imaging,ContentType=WindowsRuntime];"
+                     "$bitmapType=[Windows.Graphics.Imaging.SoftwareBitmap,Windows.Graphics.Imaging,ContentType=WindowsRuntime];"
+                     "$ocrResultType=[Windows.Media.Ocr.OcrResult,Windows.Media.Ocr,ContentType=WindowsRuntime];"
+                     "$file=AwaitOperation ($storageFileType::GetFileFromPathAsync($imagePath)) $storageFileType;"
+                     "$stream=AwaitOperation ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) $streamType;"
+                     "$decoder=AwaitOperation ([Windows.Graphics.Imaging.BitmapDecoder,Windows.Graphics.Imaging,ContentType=WindowsRuntime]::CreateAsync($stream)) $decoderType;"
+                     "$bitmap=AwaitOperation ($decoder.GetSoftwareBitmapAsync()) $bitmapType;"
+                     "$engine=[Windows.Media.Ocr.OcrEngine,Windows.Media.Ocr,ContentType=WindowsRuntime]::TryCreateFromUserProfileLanguages();"
+                     "if ($null -eq $engine) { Write-Output ''; exit 0; }"
+                     "$result=AwaitOperation ($engine.RecognizeAsync($bitmap)) $ocrResultType;"
+                     "Write-Output ($result.Text)")
+                    .arg(escapedImagePath);
+
+    process.start(QStringLiteral("powershell"), arguments);
+    if (!process.waitForFinished(15000)) {
+        process.kill();
+        return {};
+    }
+
+    const QString output = QString::fromUtf8(process.readAllStandardOutput()).trimmed();
+    if (!output.isEmpty()) {
+        return output;
+    }
+
+    return QString::fromUtf8(process.readAllStandardError()).trimmed();
+}
+
+QString AutoKeyController::recognizeCharacterNameFromWindow(const HWND hwnd) const
+{
+    const QImage image = captureWindowClientImage(hwnd);
+    if (image.isNull()) {
+        return {};
+    }
+
+    const QRect roi = autoBindNameRegion(image.size());
+    if (!roi.isValid()) {
+        return {};
+    }
+
+    QImage cropped = image.copy(roi).convertToFormat(QImage::Format_ARGB32);
+    cropped = cropped.scaled(cropped.width() * 3, cropped.height() * 3, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+
+    QTemporaryDir tempDir;
+    if (!tempDir.isValid()) {
+        return {};
+    }
+
+    const QString imagePath = QDir(tempDir.path()).filePath(QStringLiteral("ocr_target.png"));
+    if (!cropped.save(imagePath)) {
+        return {};
+    }
+
+    return recognizeTextFromImageFile(imagePath);
 }
